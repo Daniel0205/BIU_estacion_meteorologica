@@ -1,5 +1,4 @@
-# API de datos del sensor
-
+# API Estación Meteorológica - BIU
 API construida con FastAPI que consulta y modifica la tabla `datos_sensor` del esquema
 `public` mediante la Data API de Supabase. Incluye documentación Swagger, inicio de sesión
 con Supabase Auth y operaciones protegidas con un JWT.
