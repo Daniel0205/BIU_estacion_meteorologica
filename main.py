@@ -22,7 +22,7 @@ if (parts.scheme != "https" or not parts.hostname or parts.path or parts.query
         or "REEMPLAZAR" in key):
     raise RuntimeError("Revise SUPABASE_URL y SUPABASE_KEY en .env. Use la clave publicable.")
 
-app = FastAPI(title="BIU | Datos del sensor")
+app = FastAPI(title="BIU | Estación Meteorológica", version="1.0.0", description="API para consultar y registrar datos de la estación meteorológica de la Universidad de Ibagué.",)
 http = httpx.Client(timeout=10, trust_env=False)
 
 
