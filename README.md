@@ -49,8 +49,8 @@ con Supabase Auth y operaciones protegidas con un JWT.
 Clona el repositorio o extrae el archivo ZIP en una carpeta:
 
 ```powershell
-git clone https://github.com/czambranouteq2026/Beanstalk-BIU.git
-cd Beanstalk-BIU
+git clone https://github.com/czambranouteq2026/Backend_API_EstacionMet.git
+cd Backend_API_EstacionMet
 ```
 
 Si descargaste el ZIP, abre PowerShell en la carpeta descomprimida y continúa desde allí.
