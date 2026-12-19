@@ -95,12 +95,16 @@ def token(jwt=Depends(oauth)):
 
 class SensorDisponible(BaseModel):
     id: int
+    nombre: str | None
+    descripcion: str | None
+    lat: float | None
+    long: float | None
 
 
 class ListaSensores(BaseModel):
     sensores: list[SensorDisponible]
     siguiente_offset: int | None
-    fuente: str = "IDs con mediciones públicas"
+    fuente: str = "public.sensores"
 
 
 def crud_router(modelo):
@@ -115,13 +119,13 @@ def crud_router(modelo):
     Parcial = create_model("Parcial", __config__=modelo.model_config,
                             **{k: (v, None) for k, v in variables.items()})
 
-    def pedir(metodo="GET", params=None, body=None, jwt=None):
+    def pedir(metodo="GET", params=None, body=None, jwt=None, *, recurso=tabla):
         headers = {"apikey": key}
         if jwt:
             headers.update(Authorization="Bearer " + jwt, Prefer="return=representation")
         query = {"select": ",".join(salida.model_fields), **(params or {})}
         try:
-            r = http.request(metodo, url + "/rest/v1/" + tabla, params=query,
+            r = http.request(metodo, url + "/rest/v1/" + recurso, params=query,
                              json=body, headers=headers)
             if r.is_success:
                 return r.json()
@@ -132,29 +136,16 @@ def crud_router(modelo):
         raise HTTPException(502, "Revise la Data API y la tabla en Supabase")
 
     @app.get("/api/sensores", tags=[tabla], response_model=ListaSensores,
-             summary="Listar sensores con mediciones públicas")
-    def listar_sensores(offset: int = Query(0, ge=0, le=65536),
+             summary="Listar sensores registrados")
+    def listar_sensores(offset: int = Query(0, ge=0),
                         limit: int = Query(100, ge=1, le=200)):
-        """IDs únicos en orden ascendente. El offset cuenta sensores, no lecturas."""
-        ids = []
-        ultimo = None
-        while len(ids) <= offset + limit:
-            # Saltar todas las lecturas del último ID, incluso si llenan varias páginas.
-            filas = pedir(params={"select": "id_sensor", "order": "id_sensor.asc",
-                                  "id_sensor": "not.is.null" if ultimo is None else f"gt.{ultimo}",
-                                  "limit": 1000})
-            if not filas:
-                break
-            for fila in filas:
-                actual = fila["id_sensor"]
-                if not ids or actual != ids[-1]:
-                    ids.append(actual)
-            if ultimo is not None and ids[-1] <= ultimo:
-                raise HTTPException(502, "Supabase no avanzó al siguiente sensor")
-            ultimo = ids[-1]
-        fin = offset + limit
-        return ListaSensores(sensores=[SensorDisponible(id=i) for i in ids[offset:fin]],
-                             siguiente_offset=fin if len(ids) > fin else None)
+        """Consulta public.sensores por ID ascendente, incluso si no hay mediciones."""
+        filas = pedir(recurso="sensores", params={
+            "select": "id,nombre,descripcion,lat,long",
+            "order": "id.asc", "offset": offset, "limit": limit + 1,
+        })
+        return ListaSensores(sensores=filas[:limit],
+                             siguiente_offset=offset + limit if len(filas) > limit else None)
 
     def uno(filas):
         if not filas:
