@@ -93,6 +93,16 @@ def token(jwt=Depends(oauth)):
     return jwt
 
 
+class SensorDisponible(BaseModel):
+    id: int
+
+
+class ListaSensores(BaseModel):
+    sensores: list[SensorDisponible]
+    siguiente_offset: int | None
+    fuente: str = "IDs con mediciones públicas"
+
+
 def crud_router(modelo):
     tabla = modelo.__tablename__
     router = APIRouter(prefix="/api/" + tabla, tags=[tabla])
@@ -120,6 +130,31 @@ def crud_router(modelo):
         if r.status_code in (400, 401, 403, 409, 429):
             raise HTTPException(r.status_code, "Revise datos, credenciales y permisos de Supabase")
         raise HTTPException(502, "Revise la Data API y la tabla en Supabase")
+
+    @app.get("/api/sensores", tags=[tabla], response_model=ListaSensores,
+             summary="Listar sensores con mediciones públicas")
+    def listar_sensores(offset: int = Query(0, ge=0, le=65536),
+                        limit: int = Query(100, ge=1, le=200)):
+        """IDs únicos en orden ascendente. El offset cuenta sensores, no lecturas."""
+        ids = []
+        ultimo = None
+        while len(ids) <= offset + limit:
+            # Saltar todas las lecturas del último ID, incluso si llenan varias páginas.
+            filas = pedir(params={"select": "id_sensor", "order": "id_sensor.asc",
+                                  "id_sensor": "not.is.null" if ultimo is None else f"gt.{ultimo}",
+                                  "limit": 1000})
+            if not filas:
+                break
+            for fila in filas:
+                actual = fila["id_sensor"]
+                if not ids or actual != ids[-1]:
+                    ids.append(actual)
+            if ultimo is not None and ids[-1] <= ultimo:
+                raise HTTPException(502, "Supabase no avanzó al siguiente sensor")
+            ultimo = ids[-1]
+        fin = offset + limit
+        return ListaSensores(sensores=[SensorDisponible(id=i) for i in ids[offset:fin]],
+                             siguiente_offset=fin if len(ids) > fin else None)
 
     def uno(filas):
         if not filas:
