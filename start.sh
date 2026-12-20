@@ -20,13 +20,15 @@ URL_LOCAL="http://localhost:8000"
 URL_REAL="http://biuestacionmeteorologica-env.eba-vv7ed3ik.us-east-1.elasticbeanstalk.com"
 
 # Libera un puerto matando todos los procesos que lo ocupen (puede haber más de uno).
+# lsof devuelve código 1 cuando no hay procesos en el puerto: el "|| true" evita que
+# "set -e pipefail" aborte el script en ese caso normal (puerto ya libre).
 liberar_puerto() {
   local puerto="$1" pid
   lsof -ti:"$puerto" 2>/dev/null | while read -r pid; do
     [ -n "$pid" ] || continue
     echo "==> Puerto $puerto ocupado (PID $pid); deteniéndolo…"
     kill "$pid" 2>/dev/null || true
-  done
+  done || true
   sleep 1
 }
 
