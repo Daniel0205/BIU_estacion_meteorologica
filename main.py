@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import urlsplit, parse_qs
 from typing import Literal
 from fastapi import Request, Response
@@ -8,6 +8,7 @@ from starlette.concurrency import run_in_threadpool
 import httpx
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from pydantic import BaseModel, Field, SecretStr, create_model
 
@@ -22,8 +23,13 @@ if (parts.scheme != "https" or not parts.hostname or parts.path or parts.query
         or "REEMPLAZAR" in key):
     raise RuntimeError("Revise SUPABASE_URL y SUPABASE_KEY en .env. Use la clave publicable.")
 
-app = FastAPI(title="BIU | Estación Meteorológica", version="1.0.0", description="API para consultar y registrar datos de la estación meteorológica de la Universidad de Ibagué.",)
+app = FastAPI(title="BIU | Estación Meteorológica", version="1.0.0", description="API para consultar y registrar datos de la estación meteorológica de Broward International University (BIU University).",)
 http = httpx.Client(timeout=10, trust_env=False)
+
+# Orígenes permitidos para el dashboard React (CSV en CORS_ORIGINS; por defecto, Vite en desarrollo).
+cors_origenes = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",") if o.strip()]
+app.add_middleware(CORSMiddleware, allow_origins=cors_origenes, allow_credentials=False,
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Authorization", "Content-Type"])
 
 
 @app.get("/")
@@ -94,17 +100,13 @@ def token(jwt=Depends(oauth)):
 
 
 class SensorDisponible(BaseModel):
-    id: int
-    nombre: str | None
-    descripcion: str | None
-    lat: float | None
-    long: float | None
+    id_sensor: str
+    ultima_medicion: datetime | None = None
 
 
 class ListaSensores(BaseModel):
     sensores: list[SensorDisponible]
-    siguiente_offset: int | None
-    fuente: str = "public.sensores"
+    fuente: str = "public.datos_sensor (id_sensor distintos; no existe tabla de catálogo)"
 
 
 def crud_router(modelo):
@@ -135,25 +137,13 @@ def crud_router(modelo):
             raise HTTPException(r.status_code, "Revise datos, credenciales y permisos de Supabase")
         raise HTTPException(502, "Revise la Data API y la tabla en Supabase")
 
-    @app.get("/api/sensores", tags=[tabla], response_model=ListaSensores,
-             summary="Listar sensores registrados")
-    def listar_sensores(offset: int = Query(0, ge=0),
-                        limit: int = Query(100, ge=1, le=200)):
-        """Consulta public.sensores por ID ascendente, incluso si no hay mediciones."""
-        filas = pedir(recurso="sensores", params={
-            "select": "id,nombre,descripcion,lat,long",
-            "order": "id.asc", "offset": offset, "limit": limit + 1,
-        })
-        return ListaSensores(sensores=filas[:limit],
-                             siguiente_offset=offset + limit if len(filas) > limit else None)
-
     def uno(filas):
         if not filas:
             raise HTTPException(404, "Registro inexistente o sin autorización")
         return filas[0]
 
     @router.get("", response_model=list[salida])
-    def listar(id_sensor: int | None = Query(None, ge=-32768, le=32767),
+    def listar(id_sensor: str | None = Query(None, min_length=1, max_length=128),
                limit: int = Query(20, ge=1, le=200), offset: int = Query(0, ge=0)):
         params = {"order": "created_at.desc,id.desc", "limit": limit, "offset": offset}
         if id_sensor is not None:
@@ -166,7 +156,9 @@ def crud_router(modelo):
 
     @router.post("", response_model=salida, status_code=201)
     def crear(body: modelo, jwt=Depends(token)):
-        return uno(pedir("POST", body=body.model_dump(), jwt=jwt))
+        # exclude_none evita enviar id_sensor=null (NOT NULL): si se omite, Supabase
+        # aplica su propio valor por defecto en la columna.
+        return uno(pedir("POST", body=body.model_dump(exclude_none=True), jwt=jwt))
 
     @router.put("/{id}", response_model=salida)
     def reemplazar(id: int, body: Cambio, jwt=Depends(token)):
@@ -185,4 +177,139 @@ def crud_router(modelo):
     return router
 
 
+def supabase_get(recurso: str, params: dict):
+    """Consulta de solo lectura a la Data API de Supabase, sin requerir JWT."""
+    try:
+        r = http.get(url + "/rest/v1/" + recurso, params=params, headers={"apikey": key})
+        if r.is_success:
+            return r.json()
+    except (httpx.HTTPError, ValueError):
+        raise HTTPException(502, "No fue posible consultar Supabase") from None
+    if r.status_code in (400, 401, 403, 409, 429):
+        raise HTTPException(r.status_code, "Revise datos, credenciales y permisos de Supabase")
+    raise HTTPException(502, "Revise la Data API y la tabla en Supabase")
+
+
+@app.get("/api/sensores", tags=["sensores"], response_model=ListaSensores,
+         summary="Listar dispositivos (id_sensor) con mediciones registradas")
+def listar_sensores():
+    """No existe una tabla de catálogo de sensores en este proyecto: los dispositivos se
+    derivan de los valores distintos de id_sensor en public.datos_sensor, junto con la
+    fecha de su medición más reciente."""
+    filas = supabase_get("datos_sensor", {
+        "select": "id_sensor,created_at", "order": "id_sensor.asc,created_at.desc", "limit": 5000,
+    })
+    vistos: dict[str, str] = {}
+    for fila in filas:
+        sid = fila["id_sensor"]
+        if sid not in vistos:
+            vistos[sid] = fila["created_at"]
+    return ListaSensores(sensores=[SensorDisponible(id_sensor=sid, ultima_medicion=ts)
+                                   for sid, ts in vistos.items()])
+
+
+class Lectura(BaseModel):
+    id: int
+    created_at: datetime
+    temp: float
+    presion: float | None
+    humedad: float
+    id_sensor: str | None
+
+
+class PromedioDiario(BaseModel):
+    fecha: date
+    temp_promedio: float | None
+    presion_promedio: float | None
+    humedad_promedio: float | None
+    mediciones: int
+
+
+CAMPOS_LECTURA = "id,created_at,temp,presion,humedad,id_sensor"
+SensorId = Query(..., min_length=1, max_length=128, description="ID del sensor (texto, p. ej. '123')")
+
+lecturas_router = APIRouter(prefix="/api/lecturas", tags=["lecturas"])
+
+
+@lecturas_router.get("/ultima", response_model=Lectura,
+                     summary="Última medición de un sensor")
+def ultima_lectura(sensor_id: str = SensorId):
+    filas = supabase_get("datos_sensor", {
+        "select": CAMPOS_LECTURA, "id_sensor": f"eq.{sensor_id}",
+        "order": "created_at.desc,id.desc", "limit": 1,
+    })
+    if not filas:
+        raise HTTPException(404, "No hay mediciones para ese sensor")
+    return filas[0]
+
+
+@lecturas_router.get("/promedios", response_model=list[PromedioDiario],
+                     summary="Promedios diarios de un sensor")
+def promedios_diarios(sensor_id: str = SensorId,
+                      desde: date | None = Query(None, description="Fecha inicial incluida (por defecto, hace 30 días)"),
+                      hasta: date | None = Query(None, description="Fecha final incluida (por defecto, hoy)")):
+    hasta = hasta or datetime.utcnow().date()
+    desde = desde or hasta - timedelta(days=30)
+    if desde > hasta:
+        raise HTTPException(422, "«desde» no puede ser posterior a «hasta»")
+    if (hasta - desde).days > 366:
+        raise HTTPException(422, "El rango no puede superar 366 días")
+
+    filas, offset, pagina = [], 0, 1000
+    while True:
+        lote = supabase_get("datos_sensor", {
+            "select": "created_at,temp,presion,humedad", "id_sensor": f"eq.{sensor_id}",
+            "created_at": [f"gte.{desde.isoformat()}T00:00:00",
+                           f"lt.{(hasta + timedelta(days=1)).isoformat()}T00:00:00"],
+            "order": "created_at.asc", "limit": pagina, "offset": offset,
+        })
+        filas.extend(lote)
+        if len(lote) < pagina:
+            break
+        offset += pagina
+        if offset > 100_000:
+            raise HTTPException(413, "Demasiadas mediciones; acote el rango de fechas")
+
+    acumulado: dict[date, dict[str, list[float]]] = {}
+    for fila in filas:
+        dia = datetime.fromisoformat(fila["created_at"]).date()
+        grupo = acumulado.setdefault(dia, {"temp": [], "presion": [], "humedad": []})
+        for campo in ("temp", "presion", "humedad"):
+            valor = fila.get(campo)
+            if valor is not None:
+                grupo[campo].append(valor)
+
+    def promedio(valores):
+        return sum(valores) / len(valores) if valores else None
+
+    return [
+        PromedioDiario(fecha=dia, temp_promedio=promedio(grupo["temp"]),
+                       presion_promedio=promedio(grupo["presion"]),
+                       humedad_promedio=promedio(grupo["humedad"]),
+                       mediciones=max(len(grupo["temp"]), len(grupo["presion"]), len(grupo["humedad"])))
+        for dia, grupo in sorted(acumulado.items())
+    ]
+
+
+@lecturas_router.get("", response_model=list[Lectura],
+                     summary="Historial de mediciones con filtros de fecha y paginación")
+def historial_lecturas(sensor_id: str = SensorId,
+                       desde: datetime | None = Query(None, description="Fecha/hora inicial incluida (ISO 8601)"),
+                       hasta: datetime | None = Query(None, description="Fecha/hora final incluida (ISO 8601)"),
+                       limit: int = Query(20, ge=1, le=200), offset: int = Query(0, ge=0)):
+    if desde and hasta and desde > hasta:
+        raise HTTPException(422, "«desde» no puede ser posterior a «hasta»")
+    params = {
+        "select": CAMPOS_LECTURA, "id_sensor": f"eq.{sensor_id}",
+        "order": "created_at.desc,id.desc", "limit": limit, "offset": offset,
+    }
+    condiciones = [f"gte.{desde.isoformat()}"] if desde else []
+    if hasta:
+        condiciones.append(f"lte.{hasta.isoformat()}")
+    if condiciones:
+        params["created_at"] = condiciones if len(condiciones) > 1 else condiciones[0]
+    return supabase_get("datos_sensor", params)
+
+
+app.include_router(lecturas_router)
 app.include_router(crud_router(DatosSensor))
